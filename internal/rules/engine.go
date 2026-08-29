@@ -9,26 +9,26 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/Vigilant-LLC/runner-guard/internal/parser"
-	"github.com/Vigilant-LLC/runner-guard/internal/taint"
+	"github.com/Vigilant-LLC/runner-guard/v3/internal/parser"
+	"github.com/Vigilant-LLC/runner-guard/v3/internal/taint"
 	"gopkg.in/yaml.v3"
 )
 
 // Finding represents a single security finding produced by the rule engine.
 type Finding struct {
-	RuleID         string
-	RuleName       string
-	Severity       string
-	File           string
-	JobID          string
-	StepName       string
-	LineNumber     int
-	Description    string
-	Evidence       string // the specific YAML snippet or expression that triggered it
-	AttackScenario string
-	Fix            string
-	References     []string
-	DemoContext     string // populated only in demo mode
+	RuleID         string   `json:"rule_id"`
+	RuleName       string   `json:"name"`
+	Severity       string   `json:"severity"`
+	File           string   `json:"file"`
+	JobID          string   `json:"job_id"`
+	StepName       string   `json:"step_name"`
+	LineNumber     int      `json:"line"`
+	Description    string   `json:"description"`
+	Evidence       string   `json:"evidence"`
+	AttackScenario string   `json:"attack_scenario"`
+	Fix            string   `json:"remediation"`
+	References     []string `json:"references"`
+	DemoContext    string   `json:"demo_context,omitempty"`
 }
 
 // ThreatSignature represents a single IOC pattern loaded from signatures.yaml.
@@ -41,13 +41,30 @@ type ThreatSignature struct {
 	Severity    string   `yaml:"severity"`
 	FirstSeen   string   `yaml:"first_seen"`
 	References  []string `yaml:"references"`
+	Campaign    string   // populated from parent SignaturesFile.Campaign
 	compiled    *regexp.Regexp
 }
 
-// SignaturesFile is the top-level structure of signatures.yaml.
+// Match returns true if the compiled pattern matches the given text.
+func (s *ThreatSignature) Match(text string) bool {
+	if s.compiled == nil {
+		return false
+	}
+	return s.compiled.MatchString(text)
+}
+
+// LoadSignatures is the public API for loading threat signatures from the
+// embedded rules filesystem. Used by the monitor package for IOC matching.
+func LoadSignatures(fsys fs.FS) ([]*ThreatSignature, error) {
+	return loadSignatures(fsys)
+}
+
+// SignaturesFile is the top-level structure of a signature YAML file.
 type SignaturesFile struct {
 	Version     int                `yaml:"version"`
 	LastUpdated string             `yaml:"last_updated"`
+	Campaign    string             `yaml:"campaign"`
+	Description string             `yaml:"description"`
 	Signatures  []*ThreatSignature `yaml:"signatures"`
 }
 
@@ -83,29 +100,68 @@ func NewEngine(fsys fs.FS) (*Engine, error) {
 	return e, nil
 }
 
-// loadSignatures reads and compiles threat signatures from signatures.yaml.
+// loadSignatures reads and compiles threat signatures from the rules/signatures/
+// directory. Each .yaml file in the directory represents a campaign or threat
+// actor. Falls back to reading rules/signatures.yaml for backward compatibility.
 func loadSignatures(fsys fs.FS) ([]*ThreatSignature, error) {
-	data, err := fs.ReadFile(fsys, "rules/signatures.yaml")
+	var allSignatures []*ThreatSignature
+
+	// Try directory-based loading first (rules/signatures/*.yaml).
+	dirEntries, dirErr := fs.ReadDir(fsys, "rules/signatures")
+	if dirErr == nil {
+		for _, entry := range dirEntries {
+			if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".yaml") {
+				continue
+			}
+			path := "rules/signatures/" + entry.Name()
+			sigs, err := loadSignatureFile(fsys, path)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "Warning: failed to load signature file %s: %v\n", path, err)
+				continue
+			}
+			allSignatures = append(allSignatures, sigs...)
+		}
+		if len(allSignatures) > 0 {
+			return allSignatures, nil
+		}
+	}
+
+	// Fallback: try single-file format (rules/signatures.yaml) for backward compat.
+	sigs, err := loadSignatureFile(fsys, "rules/signatures.yaml")
+	if err != nil {
+		// Neither directory nor single file found — return empty (no signatures).
+		return nil, nil
+	}
+	return sigs, nil
+}
+
+// loadSignatureFile reads a single signature YAML file, parses it, and returns
+// compiled signatures. Invalid patterns are skipped with a warning.
+func loadSignatureFile(fsys fs.FS, path string) ([]*ThreatSignature, error) {
+	data, err := fs.ReadFile(fsys, path)
 	if err != nil {
 		return nil, err
 	}
 
 	var sf SignaturesFile
 	if err := yaml.Unmarshal(data, &sf); err != nil {
-		return nil, fmt.Errorf("parsing signatures.yaml: %w", err)
+		return nil, fmt.Errorf("parsing %s: %w", path, err)
 	}
 
+	seen := make(map[string]bool)
 	var valid []*ThreatSignature
 	for _, sig := range sf.Signatures {
-		if sig.Pattern == "" {
+		if sig.Pattern == "" || seen[sig.ID] {
 			continue
 		}
 		compiled, err := regexp.Compile(sig.Pattern)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "Warning: invalid signature pattern %q (%s): %v\n", sig.ID, sig.Pattern, err)
+			fmt.Fprintf(os.Stderr, "Warning: invalid signature pattern %q (%s) in %s: %v\n", sig.ID, sig.Pattern, path, err)
 			continue
 		}
 		sig.compiled = compiled
+		sig.Campaign = sf.Campaign
+		seen[sig.ID] = true
 		valid = append(valid, sig)
 	}
 	return valid, nil
@@ -406,6 +462,37 @@ func deduplicateAndSort(findings []Finding) []Finding {
 // isCheckoutAction returns true if the uses string refers to actions/checkout.
 func isCheckoutAction(uses string) bool {
 	return strings.HasPrefix(strings.ToLower(uses), "actions/checkout")
+}
+
+// effectivePermissions returns the resolved permissions for a job.
+// Job-level permissions override workflow-level when set.
+func effectivePermissions(wf *parser.Workflow, job *parser.Job) map[string]string {
+	if len(job.Permissions) > 0 {
+		return job.Permissions
+	}
+	return wf.Permissions
+}
+
+// isReadOnlyPermissions returns true if the permissions map only grants read
+// access. Returns false if permissions are empty (default is write), if any
+// scope has "write" access, or if "_all" is "write-all".
+func isReadOnlyPermissions(perms map[string]string) bool {
+	if len(perms) == 0 {
+		return false // no permissions block = default (broad access)
+	}
+
+	// Check for global permission strings.
+	if all, ok := perms["_all"]; ok {
+		return all == "read-all" || all == "read"
+	}
+
+	// Check individual scopes - all must be "read" or "none".
+	for _, v := range perms {
+		if v == "write" {
+			return false
+		}
+	}
+	return true
 }
 
 // makeFinding builds a Finding from the engine's loaded rule metadata.
@@ -720,6 +807,10 @@ func (e *Engine) checkRGS007(wf *parser.Workflow) []Finding {
 	var findings []Finding
 
 	for jobID, job := range wf.Jobs {
+		// Check if this job has read-only permissions (reduces severity).
+		perms := effectivePermissions(wf, job)
+		readOnly := isReadOnlyPermissions(perms)
+
 		for _, step := range job.Steps {
 			if step.Uses == "" {
 				continue
@@ -740,6 +831,10 @@ func (e *Engine) checkRGS007(wf *parser.Workflow) []Finding {
 				// No ref at all — flag it
 				f := e.makeFinding("RGS-007", wf, jobID, step,
 					"Third-party action with no version pin: "+step.Uses)
+				if readOnly {
+					f.Severity = "low"
+					f.Evidence += " (job has read-only permissions, reducing impact)"
+				}
 				findings = append(findings, f)
 				continue
 			}
@@ -748,6 +843,10 @@ func (e *Engine) checkRGS007(wf *parser.Workflow) []Finding {
 			if !shaPattern.MatchString(ref) {
 				f := e.makeFinding("RGS-007", wf, jobID, step,
 					"Third-party action pinned to mutable ref '"+ref+"': "+step.Uses)
+				if readOnly {
+					f.Severity = "low"
+					f.Evidence += " (job has read-only permissions, reducing impact)"
+				}
 				findings = append(findings, f)
 			}
 		}

@@ -15,21 +15,25 @@ import (
 	"github.com/fatih/color"
 	"github.com/spf13/cobra"
 
-	runnerguard "github.com/Vigilant-LLC/runner-guard"
-	"github.com/Vigilant-LLC/runner-guard/internal/autofix"
-	"github.com/Vigilant-LLC/runner-guard/internal/config"
-	"github.com/Vigilant-LLC/runner-guard/internal/git"
-	ghclient "github.com/Vigilant-LLC/runner-guard/internal/github"
-	"github.com/Vigilant-LLC/runner-guard/internal/reporter"
-	"github.com/Vigilant-LLC/runner-guard/internal/rules"
-	"github.com/Vigilant-LLC/runner-guard/internal/scanner"
+	runnerguard "github.com/Vigilant-LLC/runner-guard/v3"
+	"github.com/Vigilant-LLC/runner-guard/v3/internal/autofix"
+	"github.com/Vigilant-LLC/runner-guard/v3/internal/batch"
+	"github.com/Vigilant-LLC/runner-guard/v3/internal/cli"
+	"github.com/Vigilant-LLC/runner-guard/v3/internal/config"
+	"github.com/Vigilant-LLC/runner-guard/v3/internal/deps"
+	"github.com/Vigilant-LLC/runner-guard/v3/internal/git"
+	ghclient "github.com/Vigilant-LLC/runner-guard/v3/internal/github"
+	"github.com/Vigilant-LLC/runner-guard/v3/internal/monitor"
+	"github.com/Vigilant-LLC/runner-guard/v3/internal/reporter"
+	"github.com/Vigilant-LLC/runner-guard/v3/internal/rules"
+	"github.com/Vigilant-LLC/runner-guard/v3/internal/scanner"
 )
 
 // Build-time variables injected via ldflags:
 //
 //	go build -ldflags "-X main.version=1.0.0 -X main.commit=$(git rev-parse HEAD) -X main.date=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 var (
-	version = "2.5.2"
+	version = "3.1.4"
 	commit  = "dev"
 	date    = "unknown"
 )
@@ -95,10 +99,47 @@ var scenarios = []demoScenario{
 // ---------------------------------------------------------------------------
 
 func main() {
+	// If no arguments provided, show interactive menu.
+	if len(os.Args) == 1 {
+		cli.Version = version
+		selection := cli.ShowMenu()
+		if selection == "" {
+			return
+		}
+		// Map menu selection to os.Args for cobra to process.
+		switch {
+		case strings.HasPrefix(selection, "scan:"):
+			path := strings.TrimPrefix(selection, "scan:")
+			os.Args = []string{os.Args[0], "scan", path}
+		case strings.HasPrefix(selection, "batch:"):
+			reposPath := strings.TrimPrefix(selection, "batch:")
+			os.Args = []string{os.Args[0], "scan", "--repos", reposPath}
+		case strings.HasPrefix(selection, "check-deps:"):
+			path := strings.TrimPrefix(selection, "check-deps:")
+			os.Args = []string{os.Args[0], "check-deps", path}
+		case strings.HasPrefix(selection, "audit-deps:"):
+			path := strings.TrimPrefix(selection, "audit-deps:")
+			os.Args = []string{os.Args[0], "audit-deps", path}
+		case strings.HasPrefix(selection, "monitor:"):
+			path := strings.TrimPrefix(selection, "monitor:")
+			os.Args = []string{os.Args[0], "monitor", path}
+		case strings.HasPrefix(selection, "fix:"):
+			path := strings.TrimPrefix(selection, "fix:")
+			os.Args = []string{os.Args[0], "fix", path}
+		case selection == "demo":
+			os.Args = []string{os.Args[0], "demo"}
+		default:
+			return
+		}
+	}
+
 	rootCmd := newRootCmd()
 
 	rootCmd.AddCommand(
 		newScanCmd(),
+		newCheckDepsCmd(),
+		newAuditDepsCmd(),
+		newMonitorCmd(),
 		newDemoCmd(),
 		newBaselineCmd(),
 		newFixCmd(),
@@ -143,6 +184,9 @@ func newScanCmd() *cobra.Command {
 		noColor     bool
 		rulesFlag   string
 		groupFlag   string
+		reposFile   string
+		orgFlag     string
+		concurrency int
 	)
 
 	cmd := &cobra.Command{
@@ -154,9 +198,26 @@ and evaluates them against Runner Guard's built-in rule set.
 Path can be:
   - A local directory:     runner-guard scan .
   - A GitHub repository:   runner-guard scan github.com/owner/repo
-  - With a branch:         runner-guard scan github.com/owner/repo@main`,
-		Args: cobra.ExactArgs(1),
+  - With a branch:         runner-guard scan github.com/owner/repo@main
+  - Multiple repos:        runner-guard scan --repos repos.txt
+  - From stdin:            cat repos.txt | runner-guard scan --repos -
+  - Entire org:            runner-guard scan --org myorg`,
+		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			// Org scanning mode: --org flag
+			if orgFlag != "" {
+				return runOrgScan(orgFlag, concurrency, failOn, format, noColor, output, rulesFlag, groupFlag)
+			}
+
+			// Batch mode: --repos flag
+			if reposFile != "" {
+				return runBatchScan(reposFile, concurrency, failOn, format, noColor, output, rulesFlag, groupFlag)
+			}
+
+			if len(args) == 0 {
+				return fmt.Errorf("path argument required (or use --repos/--org for batch scanning)")
+			}
+
 			start := time.Now()
 			path := args[0]
 
@@ -255,6 +316,555 @@ Path can be:
 	cmd.Flags().BoolVar(&noColor, "no-color", false, "Disable ANSI color output")
 	cmd.Flags().StringVar(&rulesFlag, "rules", "", "Run only specific rules (comma-separated, e.g. RGS-016,RGS-018)")
 	cmd.Flags().StringVar(&groupFlag, "group", "", "Run only rules in specific groups (comma-separated: injection, permissions, secrets, supply-chain, ai-config, steganography, debug)")
+	cmd.Flags().StringVar(&reposFile, "repos", "", "Path to file with repos to scan (one per line, or '-' for stdin)")
+	cmd.Flags().StringVar(&orgFlag, "org", "", "Scan all public repos in a GitHub organization")
+	cmd.Flags().IntVar(&concurrency, "concurrency", 5, "Max concurrent scans for batch/org mode")
+
+	return cmd
+}
+
+// runBatchScan handles --repos batch scanning mode.
+func runBatchScan(reposFile string, concurrency int, failOn, format string, noColor bool, output, rulesFlag, groupFlag string) error {
+	start := time.Now()
+
+	if noColor || !isTTY() {
+		color.NoColor = true
+	}
+
+	printHeader(os.Stderr)
+
+	repos, err := batch.ParseRepoFile(reposFile)
+	if err != nil {
+		return err
+	}
+
+	if len(repos) == 0 {
+		fmt.Fprintln(os.Stderr, "No repos found in file")
+		return nil
+	}
+
+	fmt.Fprintf(os.Stderr, "Batch scanning %d repos (concurrency: %d)...\n\n", len(repos), concurrency)
+
+	cfg := batch.Config{
+		Repos:       repos,
+		Concurrency: concurrency,
+		FailOn:      failOn,
+		Format:      format,
+		NoColor:     noColor || !isTTY(),
+		RulesFS:     runnerguard.RulesFS,
+	}
+
+	if rulesFlag != "" {
+		cfg.RuleIDs = splitAndTrim(rulesFlag)
+	}
+	if groupFlag != "" {
+		cfg.Groups = splitAndTrim(groupFlag)
+	}
+
+	result := batch.Run(cfg)
+
+	// Select output destination.
+	var w io.Writer = os.Stdout
+	if output != "" {
+		f, err := os.Create(output)
+		if err != nil {
+			return fmt.Errorf("creating output file: %w", err)
+		}
+		defer f.Close()
+		w = f
+	}
+
+	duration := time.Since(start)
+
+	switch format {
+	case "json":
+		if err := batch.WriteJSONReport(w, result); err != nil {
+			return fmt.Errorf("writing JSON report: %w", err)
+		}
+	case "csv":
+		if err := batch.WriteCSVReport(w, result); err != nil {
+			return fmt.Errorf("writing CSV report: %w", err)
+		}
+	default:
+		batch.WriteConsoleReport(w, result, noColor || !isTTY(), duration)
+	}
+
+	os.Exit(result.ExitCode)
+	return nil
+}
+
+// runOrgScan lists all repos in a GitHub org and scans them using batch infrastructure.
+func runOrgScan(org string, concurrency int, failOn, format string, noColor bool, output, rulesFlag, groupFlag string) error {
+	start := time.Now()
+
+	if noColor || !isTTY() {
+		color.NoColor = true
+	}
+
+	printHeader(os.Stderr)
+
+	fmt.Fprintf(os.Stderr, "Listing repositories for organization %s...\n", org)
+
+	repos, err := ghclient.ListOrgRepos(org)
+	if err != nil {
+		return fmt.Errorf("listing org repos: %w", err)
+	}
+
+	if len(repos) == 0 {
+		fmt.Fprintln(os.Stderr, "No public repositories found in organization.")
+		return nil
+	}
+
+	fmt.Fprintf(os.Stderr, "Found %d public repositories. Scanning (concurrency: %d)...\n\n", len(repos), concurrency)
+
+	cfg := batch.Config{
+		Repos:       repos,
+		Concurrency: concurrency,
+		FailOn:      failOn,
+		Format:      format,
+		NoColor:     noColor || !isTTY(),
+		RulesFS:     runnerguard.RulesFS,
+	}
+
+	if rulesFlag != "" {
+		cfg.RuleIDs = splitAndTrim(rulesFlag)
+	}
+	if groupFlag != "" {
+		cfg.Groups = splitAndTrim(groupFlag)
+	}
+
+	result := batch.Run(cfg)
+
+	// Select output destination.
+	var w io.Writer = os.Stdout
+	if output != "" {
+		f, err := os.Create(output)
+		if err != nil {
+			return fmt.Errorf("creating output file: %w", err)
+		}
+		defer f.Close()
+		w = f
+	}
+
+	duration := time.Since(start)
+
+	switch format {
+	case "json":
+		if err := batch.WriteJSONReport(w, result); err != nil {
+			return fmt.Errorf("writing JSON report: %w", err)
+		}
+	case "csv":
+		if err := batch.WriteCSVReport(w, result); err != nil {
+			return fmt.Errorf("writing CSV report: %w", err)
+		}
+	default:
+		batch.WriteConsoleReport(w, result, noColor || !isTTY(), duration)
+	}
+
+	os.Exit(result.ExitCode)
+	return nil
+}
+
+// ---------------------------------------------------------------------------
+// check-deps command
+// ---------------------------------------------------------------------------
+
+func newCheckDepsCmd() *cobra.Command {
+	var (
+		format  string
+		failOn  string
+		output  string
+		noColor bool
+	)
+
+	cmd := &cobra.Command{
+		Use:   "check-deps [path]",
+		Short: "Check dependencies for known compromised packages",
+		Long: `Scans lock files (package-lock.json, requirements.txt, go.sum) in the
+given directory and checks installed packages against a database of known
+compromised versions from confirmed supply chain attacks.
+
+Supported ecosystems: npm, PyPI, Go`,
+		Args: cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			dir := "."
+			if len(args) > 0 {
+				dir = args[0]
+			}
+
+			if noColor || !isTTY() {
+				color.NoColor = true
+			}
+
+			printHeader(os.Stderr)
+
+			// Load the compromised packages database.
+			db, err := deps.LoadDatabase(runnerguard.RulesFS)
+			if err != nil {
+				return err
+			}
+			fmt.Fprintf(os.Stderr, "Loaded %d compromised package entries\n", len(db.Packages))
+			fmt.Fprintf(os.Stderr, "Scanning %s for lock files...\n", dir)
+
+			findings, err := deps.CheckDependencies(dir, db)
+			if err != nil {
+				return err
+			}
+
+			// Select output destination.
+			var w io.Writer = os.Stdout
+			if output != "" {
+				f, err := os.Create(output)
+				if err != nil {
+					return fmt.Errorf("creating output file: %w", err)
+				}
+				defer f.Close()
+				w = f
+			}
+
+			if format == "json" {
+				enc := json.NewEncoder(w)
+				enc.SetIndent("", "  ")
+				enc.Encode(findings)
+			} else {
+				writeDepFindings(w, findings, noColor || !isTTY())
+			}
+
+			if len(findings) == 0 {
+				fmt.Fprintln(os.Stderr, "\nNo compromised packages detected.")
+				return nil
+			}
+
+			// Check fail-on threshold.
+			for _, f := range findings {
+				if severityMeetsThreshold(f.Package.Severity, failOn) {
+					os.Exit(1)
+				}
+			}
+
+			return nil
+		},
+	}
+
+	cmd.Flags().StringVarP(&format, "format", "f", "console", "Output format: console, json")
+	cmd.Flags().StringVar(&failOn, "fail-on", "high", "Minimum severity to exit non-zero: low, medium, high, critical")
+	cmd.Flags().StringVarP(&output, "output", "o", "", "Write report to file")
+	cmd.Flags().BoolVar(&noColor, "no-color", false, "Disable ANSI color output")
+
+	return cmd
+}
+
+func writeDepFindings(w io.Writer, findings []deps.Finding, noColor bool) {
+	if len(findings) == 0 {
+		return
+	}
+
+	red := color.New(color.FgRed, color.Bold).SprintFunc()
+	yellow := color.New(color.FgYellow).SprintFunc()
+	white := color.New(color.FgWhite, color.Bold).SprintFunc()
+
+	fmt.Fprintln(w)
+	fmt.Fprintf(w, "%s\n", white("Compromised Packages Detected"))
+	fmt.Fprintln(w)
+
+	for _, f := range findings {
+		sev := red("CRITICAL")
+		if f.Package.Severity == "high" {
+			sev = yellow("HIGH")
+		}
+
+		fmt.Fprintf(w, "  [%s] %s@%s\n", sev, f.Installed.Name, f.Installed.Version)
+		fmt.Fprintf(w, "    Campaign:  %s (%s)\n", f.Package.Campaign, f.Package.Date)
+		fmt.Fprintf(w, "    Lock file: %s\n", f.Installed.LockFile)
+		fmt.Fprintf(w, "    %s\n", f.Package.Description)
+		fmt.Fprintln(w)
+	}
+
+	fmt.Fprintf(w, "Total: %d compromised package(s) found\n", len(findings))
+}
+
+func severityMeetsThreshold(severity, threshold string) bool {
+	levels := map[string]int{"low": 1, "medium": 2, "high": 3, "critical": 4}
+	return levels[severity] >= levels[threshold]
+}
+
+// ---------------------------------------------------------------------------
+// audit-deps command
+// ---------------------------------------------------------------------------
+
+func newAuditDepsCmd() *cobra.Command {
+	var (
+		format      string
+		failOn      string
+		output      string
+		noColor     bool
+		concurrency int
+		rulesFlag   string
+		groupFlag   string
+	)
+
+	cmd := &cobra.Command{
+		Use:   "audit-deps [path]",
+		Short: "Audit upstream dependency CI/CD pipelines for vulnerabilities",
+		Long: `Resolves your project's dependencies to their source repositories and
+scans each repository's CI/CD pipeline for security vulnerabilities.
+
+Answers: "Are my dependencies' build pipelines secure?"
+
+Supported ecosystems: npm, PyPI, Go`,
+		Args: cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			dir := "."
+			if len(args) > 0 {
+				dir = args[0]
+			}
+
+			if noColor || !isTTY() {
+				color.NoColor = true
+			}
+
+			printHeader(os.Stderr)
+
+			cfg := deps.AuditConfig{
+				Dir:         dir,
+				Concurrency: concurrency,
+				FailOn:      failOn,
+				RulesFS:     runnerguard.RulesFS,
+			}
+
+			if rulesFlag != "" {
+				cfg.RuleIDs = splitAndTrim(rulesFlag)
+			}
+			if groupFlag != "" {
+				cfg.Groups = splitAndTrim(groupFlag)
+			}
+
+			results, err := deps.AuditUpstream(cfg)
+			if err != nil {
+				return err
+			}
+
+			if len(results) == 0 {
+				fmt.Fprintln(os.Stderr, "No dependencies with resolvable source repos found.")
+				return nil
+			}
+
+			// Select output destination.
+			var w io.Writer = os.Stdout
+			if output != "" {
+				f, err := os.Create(output)
+				if err != nil {
+					return fmt.Errorf("creating output file: %w", err)
+				}
+				defer f.Close()
+				w = f
+			}
+
+			if format == "json" {
+				enc := json.NewEncoder(w)
+				enc.SetIndent("", "  ")
+				enc.Encode(results)
+			} else {
+				writeAuditReport(w, results, noColor || !isTTY())
+			}
+
+			// Check fail-on threshold across all upstream findings.
+			for _, r := range results {
+				for _, f := range r.Findings {
+					if severityMeetsThreshold(f.Severity, failOn) {
+						os.Exit(1)
+					}
+				}
+			}
+
+			return nil
+		},
+	}
+
+	cmd.Flags().StringVarP(&format, "format", "f", "console", "Output format: console, json")
+	cmd.Flags().StringVar(&failOn, "fail-on", "high", "Minimum severity to exit non-zero")
+	cmd.Flags().StringVarP(&output, "output", "o", "", "Write report to file")
+	cmd.Flags().BoolVar(&noColor, "no-color", false, "Disable ANSI color output")
+	cmd.Flags().IntVar(&concurrency, "concurrency", 5, "Max concurrent upstream scans")
+	cmd.Flags().StringVar(&rulesFlag, "rules", "", "Run only specific rules")
+	cmd.Flags().StringVar(&groupFlag, "group", "", "Run only rules in specific groups")
+
+	return cmd
+}
+
+func writeAuditReport(w io.Writer, results []deps.AuditResult, noColor bool) {
+	red := color.New(color.FgRed, color.Bold).SprintFunc()
+	yellow := color.New(color.FgYellow).SprintFunc()
+	green := color.New(color.FgGreen).SprintFunc()
+	cyan := color.New(color.FgCyan).SprintFunc()
+	white := color.New(color.FgWhite, color.Bold).SprintFunc()
+	gray := color.New(color.FgHiBlack).SprintFunc()
+
+	sep := strings.Repeat("\u2501", 70)
+
+	fmt.Fprintln(w, sep)
+	fmt.Fprintf(w, "%s\n", white("Upstream Pipeline Audit"))
+	fmt.Fprintln(w, sep)
+	fmt.Fprintln(w)
+
+	// Calculate column widths from data.
+	pkgWidth := 20
+	repoWidth := 15
+	for _, r := range results {
+		if len(r.Package) > pkgWidth {
+			pkgWidth = len(r.Package)
+		}
+		sr := shortRepo(r.Repo)
+		if len(sr) > repoWidth {
+			repoWidth = len(sr)
+		}
+	}
+	if pkgWidth > 40 {
+		pkgWidth = 40
+	}
+	if repoWidth > 30 {
+		repoWidth = 30
+	}
+
+	// Summary table.
+	fmtStr := fmt.Sprintf("%%-%ds  %%-%ds  %%6s  %%5s  %%6s\n", pkgWidth, repoWidth)
+	fmt.Fprintf(w, fmtStr, white("Package"), white("Repo"), white("Score"), white("Grade"), white("Issues"))
+	fmt.Fprintf(w, fmtStr, strings.Repeat("-", pkgWidth), strings.Repeat("-", repoWidth), "------", "-----", "------")
+
+	totalFindings := 0
+	cleanCount := 0
+	errorCount := 0
+
+	for _, r := range results {
+		if r.Error != "" {
+			if r.Error != "no workflows" {
+				fmt.Fprintf(w, fmtStr, r.Package, gray(shortRepo(r.Repo)), red("ERR"), "-", r.Error)
+				errorCount++
+			}
+			continue
+		}
+
+		findings := len(r.Findings)
+		totalFindings += findings
+
+		if findings == 0 {
+			cleanCount++
+		}
+
+		gradeColor := green
+		switch {
+		case r.Score.Total < 60:
+			gradeColor = red
+		case r.Score.Total < 80:
+			gradeColor = yellow
+		case r.Score.Total < 90:
+			gradeColor = cyan
+		}
+
+		issueStr := fmt.Sprintf("%d", findings)
+		if findings == 0 {
+			issueStr = green("0")
+		}
+
+		fmt.Fprintf(w, fmtStr,
+			r.Package,
+			gray(shortRepo(r.Repo)),
+			gradeColor(fmt.Sprintf("%d", r.Score.Total)),
+			gradeColor(r.Score.Grade),
+			issueStr,
+		)
+	}
+
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, sep)
+
+	scanned := len(results) - errorCount
+	fmt.Fprintf(w, "%d upstream pipelines scanned, %d findings, %d clean\n", scanned, totalFindings, cleanCount)
+	fmt.Fprintln(w, sep)
+
+	// Detail for repos with findings.
+	for _, r := range results {
+		if len(r.Findings) == 0 || r.Error != "" {
+			continue
+		}
+
+		fmt.Fprintln(w)
+		fmt.Fprintf(w, "%s %s (%s) - score %d/100 %s\n",
+			white(">>"), white(r.Package), gray(r.Repo), r.Score.Total, r.Score.Grade)
+
+		for _, f := range r.Findings {
+			sev := strings.ToUpper(f.Severity)
+			switch strings.ToLower(f.Severity) {
+			case "critical":
+				sev = red(sev)
+			case "high":
+				sev = red(sev)
+			case "medium":
+				sev = yellow(sev)
+			case "low":
+				sev = cyan(sev)
+			}
+			fmt.Fprintf(w, "  [%s] %s %s - %s\n", sev, f.RuleID, gray(f.File), f.RuleName)
+		}
+	}
+}
+
+func shortRepo(repo string) string {
+	return strings.TrimPrefix(repo, "github.com/")
+}
+
+// ---------------------------------------------------------------------------
+// monitor command
+// ---------------------------------------------------------------------------
+
+func newMonitorCmd() *cobra.Command {
+	var (
+		interval    int
+		alertMode   string
+		webhookURL  string
+		concurrency int
+	)
+
+	cmd := &cobra.Command{
+		Use:   "monitor [path]",
+		Short: "Continuously monitor dependencies for new compromised releases",
+		Long: `Polls package registries (npm, PyPI) for new releases of your
+dependencies and runs threat signature detection against release metadata.
+
+Alerts when a dependency publishes a version that matches known IOC patterns
+or appears in the compromised packages database.
+
+Examples:
+  runner-guard monitor .                           # monitor deps in current dir
+  runner-guard monitor . --interval 60             # poll every 60 seconds
+  runner-guard monitor . --alert slack --webhook-url https://hooks.slack.com/...
+  runner-guard monitor . --alert pagerduty          # uses RUNNER_GUARD_PAGERDUTY_KEY env var`,
+		Args: cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			dir := "."
+			if len(args) > 0 {
+				dir = args[0]
+			}
+
+			printHeader(os.Stderr)
+
+			cfg := monitor.Config{
+				Dir:         dir,
+				Interval:    time.Duration(interval) * time.Second,
+				AlertMode:   alertMode,
+				WebhookURL:  webhookURL,
+				RulesFS:     runnerguard.RulesFS,
+				Concurrency: concurrency,
+			}
+
+			return monitor.Run(cfg)
+		},
+	}
+
+	cmd.Flags().IntVar(&interval, "interval", 300, "Poll interval in seconds (default: 300)")
+	cmd.Flags().StringVar(&alertMode, "alert", "console", "Alert mode: console, slack, webhook, pagerduty")
+	cmd.Flags().StringVar(&webhookURL, "webhook-url", "", "Webhook URL for alerts (or set RUNNER_GUARD_WEBHOOK_URL env var)")
+	cmd.Flags().IntVar(&concurrency, "concurrency", 5, "Max concurrent registry checks")
 
 	return cmd
 }
@@ -446,7 +1056,7 @@ func buildDemoContexts(sc demoScenario) map[string]string {
 		"RGS-005", "RGS-006", "RGS-007", "RGS-008",
 		"RGS-009", "RGS-010", "RGS-011", "RGS-012",
 		"RGS-014", "RGS-015", "RGS-016", "RGS-017",
-		"RGS-018",
+		"RGS-018", "RGS-019",
 	}
 
 	contexts := make(map[string]string, len(ruleIDs))

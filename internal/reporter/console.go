@@ -7,7 +7,8 @@ import (
 	"time"
 
 	"github.com/fatih/color"
-	"github.com/Vigilant-LLC/runner-guard/internal/rules"
+	"github.com/Vigilant-LLC/runner-guard/v3/internal/rules"
+	"github.com/Vigilant-LLC/runner-guard/v3/internal/score"
 )
 
 // ReportConsole writes color-coded findings to the provided writer.
@@ -48,6 +49,8 @@ func ReportConsole(w io.Writer, findings []rules.Finding, noColor bool, duration
 
 	if len(findings) == 0 {
 		fmt.Fprintln(w, green("\u2713 No issues found. Stay vigilant."))
+		s := score.Calculate(findings)
+		fmt.Fprint(w, s.String())
 		fmt.Fprintf(w, "\nScan completed in %s\n", duration)
 		if !isDemo {
 			printFooter(w, thinSep)
@@ -151,6 +154,10 @@ func ReportConsole(w io.Writer, findings []rules.Finding, noColor bool, duration
 		cyan(fmt.Sprintf("%d", counts["low"])),
 	)
 
+	// Runner Guard Score.
+	s := score.Calculate(findings)
+	fmt.Fprint(w, s.String())
+
 	fmt.Fprintf(w, "\nScan completed in %s\n", duration)
 
 	if !isDemo {
@@ -162,6 +169,6 @@ func printFooter(w io.Writer, sep string) {
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, sep)
 	fmt.Fprintln(w, "Need forensic validation & remediation assurance?")
-	fmt.Fprintln(w, "\u2192 Vigilant Pipeline Assessment: vigilantnow.com")
+	fmt.Fprintln(w, "\u2192 Vigilant Pipeline Assessment: vigilantdefense.com")
 	fmt.Fprintln(w, sep)
 }
